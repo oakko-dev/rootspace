@@ -1,6 +1,69 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isNotesApiKeyValid, NotesApiError, parseNoteUpsert, upsertNote } from "./notes-api.js";
+import {
+	appendToNote,
+	isNotesApiKeyValid,
+	NotesApiError,
+	parseNoteAppend,
+	parseNoteUpsert,
+	upsertNote,
+} from "./notes-api.js";
+
+// Minimal Supabase query stub: select returns `existing`, update records the new body.
+function appendStub(existing) {
+	const calls = { filters: [] };
+	const chain = {
+		select: () => chain,
+		update: (values) => {
+			calls.update = values;
+			return chain;
+		},
+		eq: (column, value) => {
+			calls.filters.push([column, value]);
+			return chain;
+		},
+		maybeSingle: () => Promise.resolve({ data: existing, error: null }),
+		single: () => Promise.resolve({ data: { body: calls.update.body }, error: null }),
+	};
+	return { calls, supabase: { from: () => chain } };
+}
+
+test("appendToNote adds a newline only when needed", async () => {
+	const cases = [
+		["a", "a\nb"],
+		["a\n", "a\nb"],
+		["", "b"],
+	];
+	const notes = await Promise.all(
+		cases.map(([before]) =>
+			appendToNote(appendStub({ body: before }).supabase, "user-1", { id: "n1", body: "b" }),
+		),
+	);
+	assert.deepEqual(
+		notes.map((note) => note.body),
+		cases.map(([, after]) => after),
+	);
+});
+
+test("appendToNote scopes to user and 404s on missing note", async () => {
+	const found = appendStub({ body: "a" });
+	await appendToNote(found.supabase, "user-1", { id: "n1", body: "b" });
+	assert.ok(
+		found.calls.filters.some(([column, value]) => column === "user_id" && value === "user-1"),
+	);
+
+	const missing = appendStub(null);
+	await assert.rejects(
+		appendToNote(missing.supabase, "user-1", { id: "n1", body: "b" }),
+		(error) => error.status === 404,
+	);
+});
+
+test("parseNoteAppend requires id and non-empty body", () => {
+	assert.throws(() => parseNoteAppend({ body: "x" }), NotesApiError);
+	assert.throws(() => parseNoteAppend({ id: "n1", body: "" }), NotesApiError);
+	assert.deepEqual(parseNoteAppend({ id: "n1", body: "x" }), { id: "n1", body: "x" });
+});
 
 test("isNotesApiKeyValid checks bearer key", () => {
 	assert.equal(isNotesApiKeyValid("Bearer secret", "secret"), true);
