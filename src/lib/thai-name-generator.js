@@ -3,7 +3,10 @@ function pickRandom(list, random) {
 }
 
 function generateThaiCitizenNumber(random) {
-	const baseDigits = Array.from({ length: 12 }, () => Math.floor(random() * 10));
+	// Real IDs start with 1-8 (person category), never 0 or 9.
+	const baseDigits = Array.from({ length: 12 }, (_, index) =>
+		index === 0 ? 1 + Math.floor(random() * 8) : Math.floor(random() * 10),
+	);
 	const weightedSum = baseDigits.reduce((sum, digit, index) => sum + digit * (13 - index), 0);
 	const checksum = (11 - (weightedSum % 11)) % 10;
 

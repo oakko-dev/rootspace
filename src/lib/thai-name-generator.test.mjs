@@ -17,7 +17,7 @@ test("generates a female thai name when random picks the female branch", () => {
 	const result = generateThaiName(sampleData, () => 0);
 
 	assert.deepEqual(result, {
-		citizenNumber: "0000000000001",
+		citizenNumber: "1000000000009",
 		gender: "female",
 		firstname: "มะลิ",
 		lastname: "ใจดี",
@@ -36,7 +36,7 @@ test("generates a male thai name when random picks the male branch", () => {
 	const result = generateThaiName(sampleData, () => 0.99);
 
 	assert.deepEqual(result, {
-		citizenNumber: "9999999999994",
+		citizenNumber: "8999999999996",
 		gender: "male",
 		firstname: "นนท์",
 		lastname: "แสงทอง",
