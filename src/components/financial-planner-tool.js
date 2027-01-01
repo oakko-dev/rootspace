@@ -18,6 +18,7 @@ import {
 	PLANNER_MONTHS,
 	normalizeMonthlyValues,
 } from "@/lib/financial-planner";
+import { loadPlannerMonths } from "@/lib/financial-planner-data";
 import { formatMoneyInput, parseMoneyInput } from "@/lib/money-input";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
@@ -192,6 +193,10 @@ function monthlyMap(rows, field, idField = "item_id") {
 async function loadYear(supabase, userId, year) {
 	const queries = await Promise.all(
 		Object.entries(TABLES).map(async ([key, table]) => {
+			if (key === "expenseMonths" || key === "installmentMonths") {
+				const idColumn = key === "expenseMonths" ? "item_id" : "installment_id";
+				return [key, await loadPlannerMonths(supabase, table, userId, idColumn, year)];
+			}
 			let query = supabase.from(table).select("*").eq("user_id", userId);
 			if (key !== "cards" && key !== "installments") {
 				query = query.eq("planner_year", year);
@@ -367,8 +372,10 @@ export default function FinancialPlannerTool() {
 	const [user, setUser] = useState(null);
 	const [year, setYear] = useState(new Date().getFullYear());
 	const [data, setData] = useState(emptyYear);
+	const [removed, setRemoved] = useState({});
 	const [loading, setLoading] = useState(true);
 	const [error, setError] = useState("");
+	const [saveError, setSaveError] = useState("");
 	const [saving, setSaving] = useState("");
 	const [addDialog, setAddDialog] = useState({ open: false, group: "income" });
 	const [addName, setAddName] = useState("");
@@ -381,7 +388,6 @@ export default function FinancialPlannerTool() {
 		monthly: "0",
 		startMonth: "",
 		endMonth: "",
-		monthlyPlan: {},
 	});
 
 	useEffect(() => {
@@ -389,6 +395,9 @@ export default function FinancialPlannerTool() {
 		async function load() {
 			try {
 				setLoading(true);
+				setError("");
+				setSaveError("");
+				setSaving("");
 				const { data: auth, error: authError } = await supabase.auth.getUser();
 				if (authError || !auth.user) {
 					throw new Error("You must be logged in to view your financial planner.");
@@ -399,6 +408,7 @@ export default function FinancialPlannerTool() {
 					writeBookmarkBoardUser(auth.user.id);
 					announceBookmarkBoardUser({ id: auth.user.id, email: auth.user.email });
 					setData(next);
+					setRemoved({});
 				}
 			} catch (loadError) {
 				if (active) {
@@ -469,11 +479,14 @@ export default function FinancialPlannerTool() {
 	}
 
 	function removeRow(group, itemId) {
-		if (Reflect.get(globalThis, "confirm")("Remove this planner row?")) {
+		const message =
+			group === "installments" ? "Remove this installment?" : "Remove this planner row?";
+		if (Reflect.get(globalThis, "confirm")(message)) {
 			setData((current) => ({
 				...current,
 				[group]: current[group].filter((item) => item.id !== itemId),
 			}));
+			setRemoved((current) => ({ ...current, [group]: [...(current[group] || []), itemId] }));
 		}
 	}
 
@@ -487,7 +500,6 @@ export default function FinancialPlannerTool() {
 			monthly: "0",
 			startMonth: `${year}-01`,
 			endMonth: `${year}-12`,
-			monthlyPlan: {},
 		});
 		setInstallmentDialog(true);
 	}
@@ -510,17 +522,12 @@ export default function FinancialPlannerTool() {
 			monthly,
 			startDate: startDate.toISOString(),
 			endDate: endDate.toISOString(),
-			startMonth: startDate.getUTCFullYear() === year ? startDate.getUTCMonth() : 0,
-			endMonth: endDate.getUTCFullYear() === year ? endDate.getUTCMonth() : 11,
-			monthlyPlan: PLANNER_MONTHS.map((_, monthIndex) => {
-				const key = `${year}-${String(monthIndex + 1).padStart(2, "0")}`;
-				return parseMoneyInput(installmentForm.monthlyPlan[key] ?? String(monthly)) ?? monthly;
-			}),
 		};
 		if (!user) {
 			return;
 		}
 		setSavingInstallment(true);
+		setSaveError("");
 		const now = new Date().toISOString();
 		const { error: insertError } = await supabase.from(TABLES.installments).insert({
 			user_id: user.id,
@@ -535,14 +542,17 @@ export default function FinancialPlannerTool() {
 			updated_at: now,
 		});
 		if (insertError) {
-			setError(insertError.message);
+			setSaveError(insertError.message);
 			setSavingInstallment(false);
 			return;
 		}
-		setData((current) => ({
-			...current,
-			installments: [...current.installments, item],
-		}));
+		const bounds = installmentMonthBounds(item, year);
+		if (bounds.active) {
+			setData((current) => ({
+				...current,
+				installments: [...current.installments, { ...item, ...bounds }],
+			}));
+		}
 		setInstallmentDialog(false);
 		setSavingInstallment(false);
 	}
@@ -551,121 +561,27 @@ export default function FinancialPlannerTool() {
 		setInstallmentForm((current) => ({ ...current, [field]: value }));
 	}
 
-	function removeInstallment(itemId) {
-		if (Reflect.get(globalThis, "confirm")("Remove this installment?")) {
-			setData((current) => ({
-				...current,
-				installments: current.installments.filter((item) => item.id !== itemId),
-			}));
-		}
-	}
-
 	async function save() {
-		if (!user) {
+		if (!user || saving === "saving") {
 			return;
 		}
 		setSaving("saving");
+		setSaveError("");
 		try {
-			const now = new Date().toISOString();
-			const replace = async (table, values) => {
-				const deleted = await supabase
-					.from(table)
-					.delete()
-					.eq("user_id", user.id)
-					.eq("planner_year", year);
-				if (deleted.error) {
-					throw deleted.error;
-				}
-				if (values.length) {
-					const inserted = await supabase.from(table).insert(values);
-					if (inserted.error) {
-						throw inserted.error;
-					}
-				}
-			};
-			await replace(
-				TABLES.income,
-				data.income.map((item) => ({
-					user_id: user.id,
-					id: item.id,
-					planner_year: year,
-					name: item.name,
-					notes: item.notes || "",
-					monthly: item.plan || normalizeMonthlyValues(null, 0),
-					updated_at: now,
-				})),
-			);
-			await replace(
-				TABLES.deductions,
-				data.deductions.map((item) => ({
-					user_id: user.id,
-					id: item.id,
-					planner_year: year,
-					name: item.name,
-					notes: item.notes || "",
-					monthly: item.plan || normalizeMonthlyValues(null, 0),
-					updated_at: now,
-				})),
-			);
-			await replace(
-				TABLES.installments,
-				data.installments.map((item) => ({
-					user_id: user.id,
-					id: item.id,
-					planner_year: year,
-					card_id: item.cardId,
-					name: item.name,
-					notes: item.notes || "",
-					monthly: Number(item.monthly || 0),
-					start_month: item.startDate || new Date(Date.UTC(year, item.startMonth, 1)).toISOString(),
-					end_month: item.endDate || new Date(Date.UTC(year, item.endMonth, 1)).toISOString(),
-					updated_at: now,
-				})),
-			);
-			await replace(
-				TABLES.installmentMonths,
-				data.installments.flatMap((item) =>
-					PLANNER_MONTHS.map((_, month) => ({
-						user_id: user.id,
-						installment_id: item.id,
-						planner_year: year,
-						planner_month: month + 1,
-						amount: Number(item.monthlyPlan?.[month] ?? item.monthly ?? 0),
-						updated_at: now,
-					})),
-				),
-			);
-			await replace(
-				TABLES.expenses,
-				data.expenses.map((item) => ({
-					user_id: user.id,
-					id: item.id,
-					planner_year: year,
-					name: item.name,
-					notes: item.notes || "",
-					amount: Number(item.plan?.[0] || 0),
-					expense_type: item.expense_type || "essential",
-					icon: item.icon || "HelpCircle",
-					updated_at: now,
-				})),
-			);
-			const months = data.expenses.flatMap((item) =>
-				PLANNER_MONTHS.map((_, month) => ({
-					user_id: user.id,
-					item_id: item.id,
-					planner_year: year,
-					planner_month: month + 1,
-					planned_amount: Number(item.plan?.[month] || 0),
-					actual_amount: 0,
-					updated_at: now,
-				})),
-			);
-			await replace(TABLES.expenseMonths, months);
+			const { income, deductions, expenses } = data;
+			const { error: rpcError } = await supabase.rpc("save_financial_plan", {
+				plan_year: year,
+				plan: { income, deductions, expenses, removed },
+			});
+			if (rpcError) {
+				throw new Error(rpcError.message);
+			}
+			setRemoved((current) => (current === removed ? {} : current));
 			setSaving("saved");
-			setTimeout(() => setSaving(""), 2000);
-		} catch (saveError) {
+			setTimeout(() => setSaving((current) => (current === "saved" ? "" : current)), 2000);
+		} catch (submitError) {
 			setSaving("error");
-			setError(saveError instanceof Error ? saveError.message : "Unable to save planner.");
+			setSaveError(submitError instanceof Error ? submitError.message : "Unable to save planner.");
 		}
 	}
 
@@ -677,6 +593,7 @@ export default function FinancialPlannerTool() {
 	}
 	return (
 		<div className="space-y-6">
+			{saveError ? <Alert variant="destructive">{saveError}</Alert> : null}
 			<div className="flex flex-wrap items-end justify-between gap-4 rounded-2xl border border-border bg-gradient-to-br from-card to-secondary/30 p-5 shadow-lg shadow-black/10 sm:p-6">
 				<div>
 					<div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.18em] text-primary">
@@ -693,6 +610,7 @@ export default function FinancialPlannerTool() {
 				<div className="flex items-center gap-2">
 					<select
 						value={year}
+						disabled={saving === "saving" || savingInstallment}
 						onChange={(event) => setYear(Number(event.target.value))}
 						className="h-10 rounded-md border border-input bg-background px-3 text-sm"
 					>
@@ -700,7 +618,7 @@ export default function FinancialPlannerTool() {
 							<option key={option}>{option}</option>
 						))}
 					</select>
-					<Button type="button" onClick={save} className="min-w-28">
+					<Button type="button" onClick={save} disabled={saving === "saving"} className="min-w-28">
 						{saving === "saving" ? <Icons.LoaderCircle className="size-4 animate-spin" /> : null}
 						{saving === "saving" ? "Saving..." : saving === "saved" ? "Saved" : "Save plan"}
 					</Button>
@@ -852,7 +770,7 @@ export default function FinancialPlannerTool() {
 										variant="ghost"
 										size="sm"
 										className="mt-2"
-										onClick={() => removeInstallment(item.id)}
+										onClick={() => removeRow("installments", item.id)}
 									>
 										Remove
 									</Button>

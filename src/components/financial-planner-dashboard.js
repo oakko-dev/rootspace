@@ -13,6 +13,7 @@ import {
 	installmentProgress,
 	PLANNER_MONTHS,
 } from "@/lib/financial-planner";
+import { loadPlannerMonths } from "@/lib/financial-planner-data";
 import { formatMoneyInput } from "@/lib/money-input";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
@@ -25,6 +26,21 @@ function amount(value) {
 	return `฿${formatMoneyInput(value)}`;
 }
 
+function monthKey(year, month) {
+	return `${year}-${String(month).padStart(2, "0")}`;
+}
+
+function indexHistory(rows, idColumn, value) {
+	const result = new Map();
+	for (const row of rows) {
+		const id = row[idColumn];
+		const months = result.get(id) || new Map();
+		months.set(monthKey(row.planner_year, row.planner_month), value(row));
+		result.set(id, months);
+	}
+	return result;
+}
+
 export default function FinancialPlannerDashboard() {
 	const [supabase, setSupabase] = useState(() => createSupabaseBrowserClient());
 	void setSupabase;
@@ -33,7 +49,7 @@ export default function FinancialPlannerDashboard() {
 	const [year, setYear] = useState(new Date().getFullYear());
 	const [cards, setCards] = useState([]);
 	const [installments, setInstallments] = useState([]);
-	const [paidCards, setPaidCards] = useState(new Map());
+	const [cardPayments, setCardPayments] = useState(new Map());
 	const [showCompleted, setShowCompleted] = useState(false);
 	const [loading, setLoading] = useState(true);
 	const [saving, setSaving] = useState(null);
@@ -50,12 +66,8 @@ export default function FinancialPlannerDashboard() {
 				const [cardResult, installmentResult, monthResult, cardMonthResult] = await Promise.all([
 					supabase.from(CARD_TABLE).select("*").eq("user_id", auth.data.user.id).order("name"),
 					supabase.from(YEAR_TABLE).select("*").eq("user_id", auth.data.user.id),
-					supabase.from(MONTH_TABLE).select("*").eq("user_id", auth.data.user.id),
-					supabase
-						.from(CARD_MONTH_TABLE)
-						.select("card_id, planner_year, planner_month, paid")
-						.eq("user_id", auth.data.user.id)
-						.eq("planner_year", year),
+					loadPlannerMonths(supabase, MONTH_TABLE, auth.data.user.id, "installment_id"),
+					loadPlannerMonths(supabase, CARD_MONTH_TABLE, auth.data.user.id, "card_id"),
 				]);
 				if (cardResult.error) {
 					throw cardResult.error;
@@ -63,52 +75,26 @@ export default function FinancialPlannerDashboard() {
 				if (installmentResult.error) {
 					throw installmentResult.error;
 				}
-				if (monthResult.error && !["PGRST205", "42P01"].includes(monthResult.error.code)) {
-					throw monthResult.error;
-				}
-				if (cardMonthResult.error && !["PGRST205", "42P01"].includes(cardMonthResult.error.code)) {
-					throw cardMonthResult.error;
-				}
-				const monthly = new Map(
-					(monthResult.data || []).map((row) => [
-						`${row.installment_id}:${row.planner_year}:${row.planner_month}`,
-						row,
-					]),
-				);
-				const paidByInstallment = new Map();
-				const nextPaidCards = new Map();
-				for (const row of cardMonthResult.data || []) {
-					if (row.planner_month === new Date(year, month).getMonth() + 1) {
-						nextPaidCards.set(row.card_id, row.paid);
+				for (const { error: monthError } of [monthResult, cardMonthResult]) {
+					if (monthError && !["PGRST205", "42P01"].includes(monthError.code)) {
+						throw monthError;
 					}
 				}
-				for (const row of monthResult.data || []) {
-					const paid = paidByInstallment.get(row.installment_id) || new Map();
-					paid.set(`${row.planner_year}-${String(row.planner_month).padStart(2, "0")}`, row.paid);
-					paidByInstallment.set(row.installment_id, paid);
-				}
-				const next = (installmentResult.data || [])
-					.map((item) => ({
-						...item,
-						cardId: item.card_id,
-						...installmentMonthBounds(item, year),
-						monthlyPlan: PLANNER_MONTHS.map(
-							(_, index) =>
-								monthly.get(`${item.id}:${year}:${index + 1}`)?.amount ?? Number(item.monthly || 0),
-						),
-						paidMonths: PLANNER_MONTHS.map(
-							(_, index) => monthly.get(`${item.id}:${year}:${index + 1}`)?.paid ?? false,
-						),
-					}))
-					.map((item) => ({
-						...item,
-						completed: installmentIsComplete(item, paidByInstallment.get(item.id) || new Map()),
-					}));
 				if (active) {
+					const monthRows = monthResult.data || [];
+					const monthly = indexHistory(monthRows, "installment_id", (row) => row);
+					const legacyPayments = indexHistory(monthRows, "installment_id", (row) => row.paid);
 					setUser(auth.data.user);
 					setCards(cardResult.data || []);
-					setInstallments(next);
-					setPaidCards(nextPaidCards);
+					setInstallments(
+						(installmentResult.data || []).map((item) => ({
+							...item,
+							cardId: item.card_id,
+							monthRows: monthly.get(item.id),
+							legacyPayments: legacyPayments.get(item.id),
+						})),
+					);
+					setCardPayments(indexHistory(cardMonthResult.data || [], "card_id", (row) => row.paid));
 				}
 			} catch (loadError) {
 				if (active) {
@@ -124,25 +110,44 @@ export default function FinancialPlannerDashboard() {
 		return () => {
 			active = false;
 		};
-	}, [supabase, year, month]);
+	}, [supabase]);
 
-	const activeInstallments = useMemo(
-		() => installments.filter((item) => showCompleted || !item.completed),
-		[installments, showCompleted],
+	const scheduledInstallments = useMemo(
+		() =>
+			installments.map((item) => ({
+				...item,
+				...installmentMonthBounds(item, year),
+				completed: installmentIsComplete(item, item.legacyPayments, cardPayments.get(item.cardId)),
+				monthlyPlan: PLANNER_MONTHS.map(
+					(_, index) => item.monthRows?.get(monthKey(year, index + 1))?.amount,
+				),
+				paidMonths: PLANNER_MONTHS.map((_, index) =>
+					item.legacyPayments?.get(monthKey(year, index + 1)),
+				),
+			})),
+		[installments, cardPayments, year],
 	);
-	const groups = useMemo(
-		() => calculateDashboardTotals(cards, activeInstallments, month, paidCards),
-		[cards, activeInstallments, month, paidCards],
-	);
+	const groups = useMemo(() => {
+		const key = monthKey(year, month + 1);
+		const paidCards = new Map(cards.map((card) => [card.id, cardPayments.get(card.id)?.get(key)]));
+		return calculateDashboardTotals(cards, scheduledInstallments, month, paidCards);
+	}, [cards, scheduledInstallments, month, year, cardPayments]);
 	const expected = groups.reduce((sum, card) => sum + card.expected, 0);
 	const paid = groups.reduce((sum, card) => sum + card.paid, 0);
+	const visibleCards = groups
+		.map((card) => ({
+			...card,
+			items: card.items.filter((item) => showCompleted || !item.completed),
+		}))
+		.filter((card) => card.items.length > 0);
 
 	async function updateCard(card, nextPaid) {
-		if (!user) {
+		if (!user || saving) {
 			return;
 		}
 		const key = `${card.id}:${year}:${month + 1}`;
 		setSaving(key);
+		setError("");
 		const payload = {
 			user_id: user.id,
 			card_id: card.id,
@@ -155,7 +160,12 @@ export default function FinancialPlannerDashboard() {
 		if (result.error) {
 			setError(result.error.message);
 		} else {
-			setPaidCards((current) => new Map(current).set(card.id, payload.paid));
+			setCardPayments((current) =>
+				new Map(current).set(
+					card.id,
+					new Map(current.get(card.id)).set(monthKey(year, month + 1), payload.paid),
+				),
+			);
 		}
 		setSaving(null);
 	}
@@ -216,61 +226,61 @@ export default function FinancialPlannerDashboard() {
 					</CardContent>
 				</Card>
 			</div>
-			{groups
-				.filter((card) => card.items.length)
-				.map((card) => (
-					<Card key={card.id}>
-						<CardHeader className="border-b border-border/70 bg-secondary/20">
-							<CardTitle className="flex flex-wrap items-center justify-between gap-3">
-								<span>{card.name}</span>
-								<div className="flex items-center gap-2">
-									<Badge variant="secondary">{amount(card.expected)}</Badge>
-									<Button
-										variant={card.cardPaid ? "secondary" : "outline"}
-										disabled={saving === `${card.id}:${year}:${month + 1}`}
-										onClick={() => updateCard(card, !card.cardPaid)}
-									>
-										{saving === `${card.id}:${year}:${month + 1}` ? (
-											<LoaderCircle className="animate-spin" />
-										) : card.cardPaid ? (
-											<>
-												<Check /> Paid
-											</>
-										) : (
-											"Mark paid"
-										)}
-									</Button>
-								</div>
-							</CardTitle>
-						</CardHeader>
-						<CardContent className="space-y-3 p-4">
-							{card.items.map((entry) => {
-								const item = entry;
-								const progress = installmentProgress(item, year, month);
-								return (
-									<div
-										key={item.id}
-										className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3"
-									>
-										<div>
-											<p className="font-medium">{item.name}</p>
-											<p className="text-xs text-muted-foreground">
-												{progress
-													? `Installment ${progress.current} of ${progress.total} · ${PLANNER_MONTHS[month]} ${year}`
-													: `${PLANNER_MONTHS[month]} ${year}`}
-											</p>
-										</div>
-										<p className="font-semibold tabular-nums">{amount(item.month.amount)}</p>
+			{visibleCards.map((card) => (
+				<Card key={card.id}>
+					<CardHeader className="border-b border-border/70 bg-secondary/20">
+						<CardTitle className="flex flex-wrap items-center justify-between gap-3">
+							<span>{card.name}</span>
+							<div className="flex items-center gap-2">
+								<Badge variant="secondary">{amount(card.expected)}</Badge>
+								<Button
+									variant={card.cardPaid ? "secondary" : "outline"}
+									disabled={saving !== null}
+									onClick={() => updateCard(card, !card.cardPaid)}
+								>
+									{saving === `${card.id}:${year}:${month + 1}` ? (
+										<LoaderCircle className="animate-spin" />
+									) : card.cardPaid ? (
+										<>
+											<Check /> Paid
+										</>
+									) : (
+										"Mark paid"
+									)}
+								</Button>
+							</div>
+						</CardTitle>
+					</CardHeader>
+					<CardContent className="space-y-3 p-4">
+						{card.items.map((entry) => {
+							const item = entry;
+							const progress = installmentProgress(item, year, month);
+							return (
+								<div
+									key={item.id}
+									className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3"
+								>
+									<div>
+										<p className="font-medium">{item.name}</p>
+										<p className="text-xs text-muted-foreground">
+											{progress
+												? `Installment ${progress.current} of ${progress.total} · ${PLANNER_MONTHS[month]} ${year}`
+												: `${PLANNER_MONTHS[month]} ${year}`}
+										</p>
 									</div>
-								);
-							})}
-						</CardContent>
-					</Card>
-				))}
-			{groups.some((card) => card.items.length) ? null : (
+									<p className="font-semibold tabular-nums">{amount(item.month.amount)}</p>
+								</div>
+							);
+						})}
+					</CardContent>
+				</Card>
+			))}
+			{visibleCards.length ? null : (
 				<Card>
 					<CardContent className="p-8 text-center text-sm text-muted-foreground">
-						No installments planned for this month.
+						{groups.some((card) => card.items.length)
+							? "All installments for this month are hidden. Select Show completed to view them."
+							: "No installments planned for this month."}
 					</CardContent>
 				</Card>
 			)}

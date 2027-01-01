@@ -22,6 +22,14 @@ NEXT_PUBLIC_SITE_URL=http://localhost:3456
 
 Then open `/` to verify the server can reach your configured project, or `/login` to sign in with Supabase Auth.
 
+### Financial planner database
+
+Apply `migration-financial-planner-save.sql` before deploying the updated app. It adds the `save_financial_plan` RPC without rewriting existing data. Older schemas without year-scoped income IDs need `migration-financial-planner-income-year.sql` first.
+
+On a fresh Supabase database, apply `script.sql`, `migration-financial-planner-dashboard.sql`, `migration-financial-planner-card-months.sql`, then `migration-financial-planner-save.sql`.
+
+On a disposable database, run `psql -v ON_ERROR_STOP=1 -f tests/financial-planner-save.sql` to check rollback and data preservation.
+
 You can start editing the page by modifying `app/page.js`. The page auto-updates as you edit the file.
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.

@@ -65,11 +65,11 @@ export function installmentProgress(item, year, monthIndex) {
 	return index === -1 ? null : { current: index + 1, total: months.length };
 }
 
-export function installmentIsComplete(item, paidByMonth) {
+export function installmentIsComplete(item, paidByMonth, cardPaidByMonth) {
 	return monthsBetween(
 		new Date(item.start_month || item.startDate).toISOString().slice(0, 7),
 		new Date(item.end_month || item.endDate).toISOString().slice(0, 7),
-	).every((entry) => paidByMonth.get(entry.key) === true);
+	).every((entry) => (cardPaidByMonth?.get(entry.key) ?? paidByMonth?.get(entry.key)) === true);
 }
 
 export function emptyMonthlyValues(value = 0) {
@@ -85,6 +85,10 @@ export function normalizeMonthlyValues(values, fallback = 0) {
 
 export function monthIsActive(item, monthIndex) {
 	return monthIndex >= Number(item.startMonth ?? 0) && monthIndex <= Number(item.endMonth ?? 11);
+}
+
+function installmentAmount(item, monthIndex) {
+	return Number(item.monthlyPlan?.[monthIndex] ?? item.monthly ?? 0);
 }
 
 export function calculateAnnualTotals(data) {
@@ -121,10 +125,9 @@ export function calculateAnnualTotals(data) {
 		}
 	}
 	for (const item of data.installments || []) {
-		const amount = Number(item.monthly || 0);
 		for (let month = 0; month < PLANNER_MONTHS.length; month += 1) {
 			if (monthIsActive(item, month)) {
-				installments[month] += amount;
+				installments[month] += installmentAmount(item, month);
 			}
 		}
 	}
@@ -155,7 +158,7 @@ export function calculateCardTotals(cards, installments) {
 		monthly: PLANNER_MONTHS.map((_, month) =>
 			(installments || [])
 				.filter((item) => item.cardId === card.id && monthIsActive(item, month))
-				.reduce((total, item) => total + Number(item.monthly || 0), 0),
+				.reduce((total, item) => total + installmentAmount(item, month), 0),
 		),
 	}));
 }
@@ -164,9 +167,8 @@ export function getDashboardMonth(installment, monthIndex) {
 	if (!monthIsActive(installment, monthIndex)) {
 		return null;
 	}
-	const amount = Number(installment.monthlyPlan?.[monthIndex] ?? installment.monthly ?? 0);
 	return {
-		amount,
+		amount: installmentAmount(installment, monthIndex),
 		paid: Boolean(installment.paidMonths?.[monthIndex]),
 	};
 }
@@ -179,15 +181,16 @@ export function calculateDashboardTotals(cards, installments, monthIndex, paidCa
 					item.cardId === card.id && item.active !== false && monthIsActive(item, monthIndex),
 			)
 			.map((item) => ({ ...item, month: getDashboardMonth(item, monthIndex) }));
+		const paymentStatus = paidCards.get(card.id);
 		return {
 			...card,
 			items,
 			expected: items.reduce((sum, item) => sum + item.month.amount, 0),
-			cardPaid: paidCards.get(card.id) === true,
-			paid:
-				paidCards.get(card.id) === true
-					? items.reduce((sum, item) => sum + item.month.amount, 0)
-					: 0,
+			cardPaid: paymentStatus === true,
+			paid: items.reduce(
+				(sum, item) => sum + ((paymentStatus ?? item.month.paid) ? item.month.amount : 0),
+				0,
+			),
 		};
 	});
 }

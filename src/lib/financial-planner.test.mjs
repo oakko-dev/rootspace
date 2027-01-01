@@ -48,6 +48,19 @@ test("does not complete a cross-year installment when only the first year is pai
 	);
 });
 
+test("completes a cross-year installment using card payments and legacy history", () => {
+	const installment = { start_month: "2026-12-01", end_month: "2027-02-01" };
+	const legacyPayments = new Map([["2026-12", true]]);
+	const cardPayments = new Map([
+		["2027-01", true],
+		["2027-02", true],
+	]);
+
+	assert.equal(installmentIsComplete(installment, legacyPayments, cardPayments), true);
+	cardPayments.set("2026-12", false);
+	assert.equal(installmentIsComplete(installment, legacyPayments, cardPayments), false);
+});
+
 test("does not show an installment in the same month of an inactive year", () => {
 	const [card] = calculateDashboardTotals(
 		[{ id: "card-1", name: "Firstchoice" }],
@@ -73,6 +86,21 @@ test("uses one card-level payment status for all installments", () => {
 	assert.equal(card.cardPaid, true);
 });
 
+test("counts legacy payments in Dashboard until the card has an explicit status", () => {
+	const cards = [{ id: "card-1" }];
+	const installments = [
+		{ cardId: "card-1", monthly: 100, paidMonths: [true] },
+		{ cardId: "card-1", monthly: 50, paidMonths: [false] },
+	];
+	const [legacy] = calculateDashboardTotals(cards, installments, 0);
+	const [unpaid] = calculateDashboardTotals(cards, installments, 0, new Map([["card-1", false]]));
+
+	assert.equal(legacy.expected, 150);
+	assert.equal(legacy.paid, 100);
+	assert.equal(legacy.cardPaid, false);
+	assert.equal(unpaid.paid, 0);
+});
+
 test("calculates annual cash flow from income, deductions, expenses, and installments", () => {
 	const totals = calculateAnnualTotals({
 		income: [{ monthly: 100, plan: [100, 200] }],
@@ -91,6 +119,23 @@ test("calculates card totals only for active installment months", () => {
 	);
 	assert.deepEqual(card.monthly.slice(0, 4), [0, 100, 100, 0]);
 	assert.equal(monthIsActive({ startMonth: 1, endMonth: 2 }, 2), true);
+});
+
+test("uses the same monthly override and fallback in Planner and Dashboard", () => {
+	const cards = [{ id: "card-1" }];
+	const installments = [
+		{ cardId: "card-1", monthly: 100, monthlyPlan: [120, 0], startMonth: 0, endMonth: 2 },
+	];
+	const [card] = calculateCardTotals(cards, installments);
+	const annual = calculateAnnualTotals({ installments });
+	const dashboard = [0, 1, 2].map(
+		(month) => calculateDashboardTotals(cards, installments, month)[0].expected,
+	);
+
+	assert.deepEqual(annual.installments.slice(0, 4), [120, 0, 100, 0]);
+	assert.deepEqual(annual.netPlan.slice(0, 3), [-120, 0, -100]);
+	assert.deepEqual(card.monthly.slice(0, 3), [120, 0, 100]);
+	assert.deepEqual(dashboard, [120, 0, 100]);
 });
 
 test("calculates dashboard totals from variable monthly amounts and payment status", () => {
