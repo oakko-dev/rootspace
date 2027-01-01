@@ -1,7 +1,7 @@
 "use client";
 
 import * as Icons from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -14,11 +14,14 @@ import {
 	calculateAnnualTotals,
 	calculateCardTotals,
 	installmentMonthBounds,
-	monthsBetween,
 	PLANNER_MONTHS,
 	normalizeMonthlyValues,
 } from "@/lib/financial-planner";
-import { loadPlannerMonths } from "@/lib/financial-planner-data";
+import {
+	loadPlannerMonths,
+	PLANNER_INSTALLMENTS_TABLE,
+	savePlannerInstallment,
+} from "@/lib/financial-planner-data";
 import { formatMoneyInput, parseMoneyInput } from "@/lib/money-input";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
@@ -28,7 +31,7 @@ const TABLES = {
 	deductions: "financial_planner_deductions",
 	expenses: "financial_planner_expenses",
 	expenseMonths: "financial_planner_expense_months",
-	installments: "financial_planner_installments",
+	installments: PLANNER_INSTALLMENTS_TABLE,
 	installmentMonths: "financial_planner_installment_months",
 };
 
@@ -97,7 +100,7 @@ function MoneyInput(props) {
 	);
 }
 
-function MonthYearPicker({ id, label, value, onChange }) {
+function MonthYearPicker({ id, label, value, onChange, alignEnd = false }) {
 	const [open, setOpen] = useState(false);
 	const [selectedYear = new Date().getFullYear(), selectedMonth = "01"] = value.split("-");
 	const monthLabels = Array.from({ length: 12 }, (_, index) =>
@@ -121,7 +124,7 @@ function MonthYearPicker({ id, label, value, onChange }) {
 			{open ? (
 				<dialog
 					open
-					className="absolute left-0 top-full z-[100] m-0 mt-2 w-[min(20rem,calc(100vw-2rem))] rounded-2xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xl shadow-black/25"
+					className={`absolute bottom-full z-[100] m-0 mb-2 max-h-[45dvh] w-[min(20rem,calc(100vw-7rem))] overflow-y-auto rounded-2xl border border-border/80 bg-card p-4 text-card-foreground shadow-2xl shadow-black/25 ${alignEnd ? "right-0" : "left-0"}`}
 					aria-label={`${label} picker`}
 				>
 					<div className="mb-4 flex items-start justify-between gap-3">
@@ -248,9 +251,7 @@ async function loadYear(supabase, userId, year) {
 				...item,
 				...installmentMonthBounds(item, year),
 				cardId: item.card_id,
-				monthlyPlan: PLANNER_MONTHS.map(
-					(_, month) => installmentPlans.get(item.id)?.[month] ?? Number(item.monthly || 0),
-				),
+				monthlyPlan: installmentPlans.get(item.id),
 			}))
 			.filter((item) => item.active),
 	};
@@ -381,7 +382,10 @@ export default function FinancialPlannerTool() {
 	const [addName, setAddName] = useState("");
 	const [installmentDialog, setInstallmentDialog] = useState(false);
 	const [savingInstallment, setSavingInstallment] = useState(false);
+	const [installmentError, setInstallmentError] = useState("");
 	const [collapsedInstallments, setCollapsedInstallments] = useState(false);
+	const installmentTrigger = useRef(null);
+	const addInstallmentButton = useRef(null);
 	const [installmentForm, setInstallmentForm] = useState({
 		name: "",
 		cardId: "",
@@ -432,6 +436,9 @@ export default function FinancialPlannerTool() {
 		[data.cards, data.installments],
 	);
 	const years = Array.from({ length: 5 }, (_, index) => new Date().getFullYear() - 2 + index);
+	const editingInstallment = Boolean(installmentForm.id);
+	const installmentTitle = editingInstallment ? "Edit installment" : "Add installment";
+	const installmentAction = editingInstallment ? "Save changes" : "Add installment";
 
 	function updateRow(group, itemId, field, monthOrValue, maybeValue) {
 		setData((current) => ({
@@ -490,71 +497,57 @@ export default function FinancialPlannerTool() {
 		}
 	}
 
-	function addInstallment() {
+	function openInstallment(event, item) {
 		if (data.cards.length === 0) {
 			return;
 		}
+		installmentTrigger.current = event.currentTarget;
+		setInstallmentError("");
 		setInstallmentForm({
-			name: "",
-			cardId: data.cards[0].id,
-			monthly: "0",
-			startMonth: `${year}-01`,
-			endMonth: `${year}-12`,
+			id: item?.id,
+			name: item?.name ?? "",
+			cardId: item?.cardId ?? data.cards[0].id,
+			monthly: formatMoneyInput(item?.monthly ?? 0),
+			startMonth: item?.start_month.slice(0, 7) ?? `${year}-01`,
+			endMonth: item?.end_month.slice(0, 7) ?? `${year}-12`,
 		});
 		setInstallmentDialog(true);
 	}
 
 	async function saveInstallment(event) {
-		event?.preventDefault();
-		const name = installmentForm.name.trim();
-		const card = data.cards.find((item) => item.id === installmentForm.cardId) || data.cards[0];
-		const monthly = parseMoneyInput(installmentForm.monthly);
-		const range = monthsBetween(installmentForm.startMonth, installmentForm.endMonth);
-		if (!name || !card || monthly === null || !range.length) {
-			return;
-		}
-		const startDate = new Date(`${installmentForm.startMonth}-01T00:00:00Z`);
-		const endDate = new Date(`${installmentForm.endMonth}-01T00:00:00Z`);
-		const item = {
-			id: createId(),
-			name,
-			cardId: card.id,
-			monthly,
-			startDate: startDate.toISOString(),
-			endDate: endDate.toISOString(),
-		};
-		if (!user) {
+		event.preventDefault();
+		if (!user || savingInstallment) {
 			return;
 		}
 		setSavingInstallment(true);
-		setSaveError("");
-		const now = new Date().toISOString();
-		const { error: insertError } = await supabase.from(TABLES.installments).insert({
-			user_id: user.id,
-			id: item.id,
-			planner_year: year,
-			card_id: item.cardId,
-			name: item.name,
-			notes: "",
-			monthly: item.monthly,
-			start_month: startDate.toISOString(),
-			end_month: endDate.toISOString(),
-			updated_at: now,
-		});
-		if (insertError) {
-			setSaveError(insertError.message);
+		setInstallmentError("");
+		try {
+			const saved = await savePlannerInstallment(supabase, {
+				userId: user.id,
+				id: installmentForm.id ?? createId(),
+				year,
+				editing: editingInstallment,
+				form: installmentForm,
+			});
+			const item = { ...saved, ...installmentMonthBounds(saved, year), cardId: saved.card_id };
+			setData((current) => {
+				const installments = editingInstallment
+					? current.installments.map((entry) =>
+							entry.id === item.id ? { ...entry, ...item } : entry,
+						)
+					: [...current.installments, item];
+				return { ...current, installments: installments.filter((entry) => entry.active) };
+			});
+			setInstallmentDialog(false);
+		} catch (installmentSaveError) {
+			setInstallmentError(
+				installmentSaveError instanceof Error
+					? installmentSaveError.message
+					: "Unable to save installment.",
+			);
+		} finally {
 			setSavingInstallment(false);
-			return;
 		}
-		const bounds = installmentMonthBounds(item, year);
-		if (bounds.active) {
-			setData((current) => ({
-				...current,
-				installments: [...current.installments, { ...item, ...bounds }],
-			}));
-		}
-		setInstallmentDialog(false);
-		setSavingInstallment(false);
 	}
 
 	function updateInstallmentField(field, value) {
@@ -700,7 +693,13 @@ export default function FinancialPlannerTool() {
 							aria-hidden="true"
 						/>
 					</button>
-					<Button type="button" size="sm" variant="outline" onClick={addInstallment}>
+					<Button
+						ref={addInstallmentButton}
+						type="button"
+						size="sm"
+						variant="outline"
+						onClick={openInstallment}
+					>
 						<Icons.Plus className="size-4" /> Add installment
 					</Button>
 				</CardHeader>
@@ -765,15 +764,25 @@ export default function FinancialPlannerTool() {
 										Payment window: {PLANNER_MONTHS[item.startMonth]} -{" "}
 										{PLANNER_MONTHS[item.endMonth]}
 									</p>
-									<Button
-										type="button"
-										variant="ghost"
-										size="sm"
-										className="mt-2"
-										onClick={() => removeRow("installments", item.id)}
-									>
-										Remove
-									</Button>
+									<div className="mt-2 flex gap-2">
+										<Button
+											type="button"
+											variant="outline"
+											size="sm"
+											aria-label={`Edit ${item.name}`}
+											onClick={(event) => openInstallment(event, item)}
+										>
+											Edit
+										</Button>
+										<Button
+											type="button"
+											variant="ghost"
+											size="sm"
+											onClick={() => removeRow("installments", item.id)}
+										>
+											Remove
+										</Button>
+									</div>
 								</div>
 							))}
 						</div>
@@ -782,88 +791,112 @@ export default function FinancialPlannerTool() {
 					)}
 				</CardContent>
 			</Card>
-			<Dialog open={installmentDialog} onOpenChange={setInstallmentDialog}>
-				<DialogContent className="max-w-lg overflow-visible border-border/80 bg-card p-0">
+			<Dialog
+				open={installmentDialog}
+				onOpenChange={(open) => {
+					if (!savingInstallment) {
+						setInstallmentDialog(open);
+					}
+				}}
+			>
+				<DialogContent
+					className="max-w-lg overflow-visible border-border/80 bg-card p-0"
+					aria-describedby="installment-description"
+					onCloseAutoFocus={(event) => {
+						event.preventDefault();
+						const trigger = installmentTrigger.current;
+						(trigger?.isConnected ? trigger : addInstallmentButton.current)?.focus();
+					}}
+				>
 					<DialogHeader className="mb-0 border-b border-border/70 bg-gradient-to-br from-secondary/60 to-card px-6 py-5">
 						<div className="mb-3 flex size-10 items-center justify-center rounded-xl bg-violet-400/10 text-violet-300">
 							<Icons.CreditCard className="size-5" />
 						</div>
-						<DialogTitle>Add installment</DialogTitle>
-						<p className="max-w-sm text-sm leading-5 text-muted-foreground">
-							Add a recurring card payment and define when it appears in your annual plan.
+						<DialogTitle>{installmentTitle}</DialogTitle>
+						<p
+							id="installment-description"
+							className="max-w-sm text-sm leading-5 text-muted-foreground"
+						>
+							{editingInstallment
+								? "Changes save immediately. Monthly overrides stay in place, and card payments stay with their original card."
+								: "Add a recurring card payment and define when it appears in your annual plan."}
 						</p>
 					</DialogHeader>
-					<form
-						className="space-y-5 p-6"
-						onSubmit={(event) => {
-							event.preventDefault();
-							saveInstallment();
-						}}
-					>
-						<div className="space-y-2">
-							<Label htmlFor="installment-name">Name</Label>
-							<Input
-								id="installment-name"
-								value={installmentForm.name}
-								onChange={(event) => updateInstallmentField("name", event.target.value)}
-								required
-							/>
-						</div>
-						<div className="space-y-2">
-							<Label htmlFor="installment-card">Card</Label>
-							<select
-								id="installment-card"
-								value={installmentForm.cardId}
-								onChange={(event) => updateInstallmentField("cardId", event.target.value)}
-								className="h-11 w-full rounded-xl border border-input bg-background px-3 text-sm outline-none focus:border-ring focus:ring-2 focus:ring-ring/25"
-							>
-								{data.cards.map((card) => (
-									<option key={card.id} value={card.id}>
-										{card.name}
-									</option>
-								))}
-							</select>
-						</div>
-						<div className="grid grid-cols-2 gap-3 rounded-xl border border-border/70 bg-background/40 p-3">
+					<form className="space-y-5 p-6" onSubmit={saveInstallment}>
+						{installmentError ? (
+							<Alert role="alert" variant="destructive">
+								{installmentError}
+							</Alert>
+						) : null}
+						<fieldset disabled={savingInstallment} className="min-w-0 space-y-5">
 							<div className="space-y-2">
-								<MonthYearPicker
-									id="installment-start"
-									label="Start month"
-									value={installmentForm.startMonth}
-									onChange={(value) => updateInstallmentField("startMonth", value)}
+								<Label htmlFor="installment-name">Name</Label>
+								<Input
+									id="installment-name"
+									value={installmentForm.name}
+									onChange={(event) => updateInstallmentField("name", event.target.value)}
+									required
 								/>
 							</div>
 							<div className="space-y-2">
-								<MonthYearPicker
-									id="installment-end"
-									label="End month"
-									value={installmentForm.endMonth}
-									onChange={(value) => updateInstallmentField("endMonth", value)}
-								/>
+								<Label htmlFor="installment-card">Card</Label>
+								<select
+									id="installment-card"
+									value={installmentForm.cardId}
+									onChange={(event) => updateInstallmentField("cardId", event.target.value)}
+									className="h-11 w-full rounded-xl border border-input bg-background px-3 text-sm outline-none focus:border-ring focus:ring-2 focus:ring-ring/25"
+								>
+									{data.cards.map((card) => (
+										<option key={card.id} value={card.id}>
+											{card.name}
+										</option>
+									))}
+								</select>
 							</div>
-						</div>
-						<div className="space-y-2">
-							<Label htmlFor="installment-monthly">Fixed monthly payment</Label>
-							<Input
-								id="installment-monthly"
-								inputMode="decimal"
-								value={installmentForm.monthly}
-								onChange={(event) => updateInstallmentField("monthly", event.target.value)}
-								required
-							/>
-							<p className="text-xs text-muted-foreground">
-								This amount will be used for every month in the selected payment window.
-							</p>
-						</div>
-						<div className="flex justify-end gap-2 border-t border-border/70 pt-4">
-							<Button type="button" variant="ghost" onClick={() => setInstallmentDialog(false)}>
-								Cancel
-							</Button>
-							<Button type="submit" disabled={savingInstallment}>
-								{savingInstallment ? <Icons.LoaderCircle className="size-4 animate-spin" /> : null}
-								{savingInstallment ? "Saving..." : "Add installment"}
-							</Button>
-						</div>
+							<div className="grid grid-cols-2 gap-3 rounded-xl border border-border/70 bg-background/40 p-3">
+								<div className="space-y-2">
+									<MonthYearPicker
+										id="installment-start"
+										label="Start month"
+										value={installmentForm.startMonth}
+										onChange={(value) => updateInstallmentField("startMonth", value)}
+									/>
+								</div>
+								<div className="space-y-2">
+									<MonthYearPicker
+										id="installment-end"
+										label="End month"
+										value={installmentForm.endMonth}
+										onChange={(value) => updateInstallmentField("endMonth", value)}
+										alignEnd
+									/>
+								</div>
+							</div>
+							<div className="space-y-2">
+								<Label htmlFor="installment-monthly">Fixed monthly payment</Label>
+								<Input
+									id="installment-monthly"
+									inputMode="decimal"
+									value={installmentForm.monthly}
+									onChange={(event) => updateInstallmentField("monthly", event.target.value)}
+									required
+								/>
+								<p className="text-xs text-muted-foreground">
+									This amount applies to months without a saved override.
+								</p>
+							</div>
+							<div className="flex justify-end gap-2 border-t border-border/70 pt-4">
+								<Button type="button" variant="ghost" onClick={() => setInstallmentDialog(false)}>
+									Cancel
+								</Button>
+								<Button type="submit" disabled={savingInstallment}>
+									{savingInstallment ? (
+										<Icons.LoaderCircle className="size-4 animate-spin" />
+									) : null}
+									{savingInstallment ? "Saving..." : installmentAction}
+								</Button>
+							</div>
+						</fieldset>
 					</form>
 				</DialogContent>
 			</Dialog>
